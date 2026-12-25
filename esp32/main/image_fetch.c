@@ -109,12 +109,26 @@ static const char *TAG = "link.image";
 #define VM_POLL_MS          20
 #define VM_PATH_PREFIX      "/fs/raw/"
 // Smaller ranges cost round trips: only shrink without PSRAM when the maximum
-// will not fit, and refuse rather than going below this.
+// will not fit, and refuse rather than going below this. The smart clock's
+// DMA headroom over keep is only a few KB, so it takes 1 KB ranges rather
+// than refusing.
+#if CONFIG_HOMEHUB_LED_BACKEND_SMART_CLOCK_SSD1683
+#define VM_MIN_CHUNK        (1 * 1024)
+#else
 #define VM_MIN_CHUNK        (2 * 1024)
-// Leave room for the range allocation's heap header, alignment and optional
-// poisoning canaries; otherwise a range sized to all available bytes fails
-// the post-allocation check by its own allocator overhead.
+#endif
+// Leave room past the range allocation for its heap header, alignment and
+// optional poisoning canaries; otherwise a range sized to all available
+// bytes fails the post-allocation check by its own allocator overhead.
+// The smart clock also leaves room for concurrent Wi-Fi/lwIP churn: without
+// PSRAM the range comes out of the same DMA heap that check measures
+// against keep, and its headroom is only a few KB (observed dma 33K,
+// keep ~29.9K, refusal by the overhead alone).
+#if CONFIG_HOMEHUB_LED_BACKEND_SMART_CLOCK_SSD1683
+#define VM_CHUNK_ALLOC_BYTES 1024
+#else
 #define VM_CHUNK_ALLOC_BYTES 32
+#endif
 // The GET verb, Range header and separators in noise_ctrl_req_open's copy,
 // beyond the path. Enough for two unsigned 32-bit offsets in the header.
 #define VM_REQUEST_BYTES    64
@@ -1016,24 +1030,44 @@ static bool vm_allocate_body(fetch_t *f, size_t stack, int width, const char **w
 
     size_t chunk = noise_ctrl_req_max_body();
 #if !CONFIG_SPIRAM
-    if (available - keep < VM_CHUNK_ALLOC_BYTES) return false;
-    size_t room = available - keep - VM_CHUNK_ALLOC_BYTES;
+    size_t room = available > keep + VM_CHUNK_ALLOC_BYTES
+                      ? available - keep - VM_CHUNK_ALLOC_BYTES : 0;
     if (chunk > room) chunk = room;
     size_t block = heap_caps_get_largest_free_block(VM_CAPS);
     if (chunk > block) chunk = block;
-    if (chunk < VM_MIN_CHUNK) return false;
+    if (chunk < VM_MIN_CHUNK) {
+        ESP_LOGW(TAG, "image download refused: chunk %u under minimum %u "
+                      "(available %u, keep %u, dma %u, largest %u)",
+                 (unsigned)chunk, (unsigned)VM_MIN_CHUNK, (unsigned)available,
+                 (unsigned)keep, (unsigned)dma_free, (unsigned)block);
+        return false;
+    }
 #endif
     f->body = heap_caps_malloc(chunk, VM_CAPS);
-    if (!f->body) return false;
+    if (!f->body) {
+        ESP_LOGW(TAG, "image download refused: chunk %u malloc failed "
+                      "(available %u, keep %u, dma %u)",
+                 (unsigned)chunk, (unsigned)available, (unsigned)keep,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+        return false;
+    }
     f->chunk = chunk;
 
     // Recheck after the actual allocations, including their heap overhead.
     // A concurrent allocation may also have consumed the sampled headroom.
     size_t block_need = stack > draw_bytes ? stack : draw_bytes;
     if (block_need < request_bytes) block_need = request_bytes;
-    return internal_free() >= keep
-        && heap_caps_get_free_size(MALLOC_CAP_DMA) >= keep
-        && heap_caps_get_largest_free_block(BYTE_CAPS) >= block_need;
+    size_t int_now = internal_free();
+    size_t dma_now = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    size_t block_now = heap_caps_get_largest_free_block(BYTE_CAPS);
+    if (int_now < keep || dma_now < keep || block_now < block_need) {
+        ESP_LOGW(TAG, "image download refused: post-alloc int %u, dma %u, "
+                      "largest %u (keep %u, block need %u, chunk %u)",
+                 (unsigned)int_now, (unsigned)dma_now, (unsigned)block_now,
+                 (unsigned)keep, (unsigned)block_need, (unsigned)chunk);
+        return false;
+    }
+    return true;
 }
 
 static bool start(const char *target, bool vm, int row, int gray_levels,
