@@ -110,6 +110,8 @@ HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 
+#undef strlcpy
+#define strlcpy fake_strlcpy
 static size_t strlcpy(char *dst, const char *src, size_t size) {
     size_t len = strlen(src);
     if (size) {
