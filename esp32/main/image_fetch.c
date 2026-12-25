@@ -1001,7 +1001,17 @@ static bool vm_allocate_body(fetch_t *f, size_t stack, int width, const char **w
     size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_DMA);
     if (available > dma_free) available = dma_free;
     *why = "not enough internal RAM to start the download";
-    if (available < keep) return false;
+    if (available < keep) {
+        // The numbers behind the refusal: health's heap_free_internal counts
+        // IRAM malloc() can't use, so it reads far higher than available.
+        ESP_LOGW(TAG, "image download refused: %u available, %u to keep "
+                      "(reserve %u, stack %u, draw %u, request %u), dma %u, largest %u",
+                 (unsigned)available, (unsigned)keep, (unsigned)reserve,
+                 (unsigned)stack, (unsigned)draw_bytes, (unsigned)request_bytes,
+                 (unsigned)dma_free,
+                 (unsigned)heap_caps_get_largest_free_block(BYTE_CAPS));
+        return false;
+    }
     *why = "failed to allocate";
 
     size_t chunk = noise_ctrl_req_max_body();

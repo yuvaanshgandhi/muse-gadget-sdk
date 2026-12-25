@@ -18,8 +18,13 @@
 // (classic ESP32, 4 MB flash, no PSRAM, 400x300 GDEY042T81 / SSD1683 e-ink).
 //
 // Renders status cards into a 1 KB band buffer (20 rows x 50 bytes) to keep
-// internal RAM free for TLS and the Noise control session. Image draws allocate
-// a temporary 15 KB 1-bit framebuffer only for the duration of the draw.
+// internal RAM free for TLS and the Noise control session. Image draws stream
+// through the same band buffer straight into the panel's RAM (plane 0x24):
+// image_fetch delivers rects top-to-bottom (JPEG MCU tiles left-to-right, raw
+// full-width bands), so no 15 KB framebuffer is ever allocated. Untouched
+// areas stay white. Plane 0x26 is streamed white at draw_done: finish_refresh
+// bypasses RED as 0, so the BW plane alone decides the picture, and a stale
+// status card left in 0x26 can never show through.
 
 #include "happy_anim.h"
 #include "led_status.h"
@@ -31,7 +36,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -57,8 +61,13 @@ static uint8_t s_band[SMART_CLOCK_EPD_BAND_BYTES];
 static int s_band_y;
 static int s_band_rows;
 
-// Temporary framebuffer allocated only while an image is being drawn.
-static uint8_t *s_img_fb;
+// An image streaming into panel RAM: s_band holds the rows from s_band_y
+// that have not been flushed yet. s_img_failed latches a panel write error;
+// the rest of the image is refused, but draw_done still refreshes what
+// arrived. Both are only touched under s_lock; s_img_active is atomic so the
+// restore task can defer without taking the lock first.
+static atomic_bool s_img_active;
+static bool s_img_failed;
 
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_restore_task;
@@ -270,6 +279,14 @@ static void restore_task(void *arg) {
         bool presented = false;
         uint32_t epoch = 0;
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (atomic_load(&s_img_active)) {
+            // An image is streaming into panel RAM: a card refresh now would
+            // overwrite it. Keep the restore pending and look again shortly;
+            // draw_done also notifies when a prompt is waiting.
+            xSemaphoreGive(s_lock);
+            xTaskNotifyGive(s_restore_task);
+            continue;
+        }
         if (atomic_exchange(&s_restore_pending, false)) {
             bool prompt = prompt_waiting();
             bool forced = atomic_exchange(&s_force_restore, false) || prompt;
@@ -383,6 +400,49 @@ bool led_status_display_round(void) {
     return false;
 }
 
+// Image bands are 16 rows, anchored at the first rect's top row: a JPEG MCU
+// tile is at most 16 rows tall and tiles in a row share its top, so no tile
+// is ever split across a flushed band (a 20-row band would split a tile that
+// crosses its boundary, and the next tile in that row would start above the
+// flushed rows). Raw bands are 4 rows from the same anchor. The band buffer
+// itself holds 20 rows for status cards.
+#define IMG_BAND_ROWS 16
+
+// Flush the current image band to panel RAM and start the next one white.
+// Caller holds s_lock and an image session is active.
+static bool img_flush_band(void) {
+    esp_err_t err = ssd1683_write_ram(s_band, (size_t)s_band_rows * SMART_CLOCK_EPD_ROW_BYTES);
+    s_band_y += s_band_rows;
+    s_band_rows = SMART_CLOCK_EPD_HEIGHT - s_band_y;
+    if (s_band_rows > IMG_BAND_ROWS) s_band_rows = IMG_BAND_ROWS;
+    band_clear(true);
+    if (err != ESP_OK) s_img_failed = true;
+    return err == ESP_OK;
+}
+
+// Open an image session: wake the panel, stream the white rows above the
+// image, and start the first band at its top row. The panel keeps showing
+// the old picture until draw_done refreshes. Caller holds s_lock.
+static bool img_begin(int first_y) {
+    if (ssd1683_begin_refresh() != ESP_OK) return false;
+    if (ssd1683_begin_ram(0x24) != ESP_OK) return false;
+    band_clear(true);
+    for (int y = 0; y < first_y; y += SMART_CLOCK_EPD_BAND_ROWS) {
+        int rows = first_y - y;
+        if (rows > SMART_CLOCK_EPD_BAND_ROWS) rows = SMART_CLOCK_EPD_BAND_ROWS;
+        if (ssd1683_write_ram(s_band, (size_t)rows * SMART_CLOCK_EPD_ROW_BYTES) != ESP_OK) {
+            return false;
+        }
+    }
+    s_band_y = first_y;
+    s_band_rows = SMART_CLOCK_EPD_HEIGHT - first_y;
+    if (s_band_rows > IMG_BAND_ROWS) s_band_rows = IMG_BAND_ROWS;
+    band_clear(true);
+    s_img_failed = false;
+    atomic_store(&s_img_active, true);
+    return true;
+}
+
 bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     if (!atomic_load(&s_ready) || !pixels || x < 0 || y < 0 || w <= 0 || h <= 0 ||
         x >= SMART_CLOCK_EPD_WIDTH || y >= SMART_CLOCK_EPD_HEIGHT ||
@@ -390,31 +450,33 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
         return false;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_img_fb) {
-        s_img_fb = malloc(SMART_CLOCK_EPD_FRAME_BYTES);
-        if (!s_img_fb) {
-            ESP_LOGE(TAG, "image buffer alloc failed");
-            xSemaphoreGive(s_lock);
-            return false;
-        }
-        memset(s_img_fb, 0xFF, SMART_CLOCK_EPD_FRAME_BYTES);
+    if (!atomic_load(&s_img_active) && !img_begin(y)) {
+        ESP_LOGE(TAG, "image stream start failed");
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    // Rects arrive top-to-bottom; rows already flushed to panel RAM cannot
+    // be redrawn, and a latched panel error refuses the rest of the image.
+    if (s_img_failed || y < s_band_y) {
+        s_img_failed = true;
+        xSemaphoreGive(s_lock);
+        return false;
     }
     const uint8_t *src = (const uint8_t *)pixels;
     for (int row = 0; row < h; row++) {
         int py = y + row;
+        while (py >= s_band_y + s_band_rows) {
+            if (!img_flush_band()) {
+                xSemaphoreGive(s_lock);
+                return false;
+            }
+        }
         for (int col = 0; col < w; col++) {
             int px = x + col;
             uint16_t rgb = (uint16_t)((uint16_t)src[0] << 8 | src[1]);
             src += 2;
             uint8_t luma = luma_from_rgb565(rgb);
-            bool white = luma >= s_bayer4[py & 3][px & 3];
-            size_t idx = (size_t)py * SMART_CLOCK_EPD_ROW_BYTES + (size_t)(px >> 3);
-            uint8_t mask = (uint8_t)(0x80U >> (px & 7));
-            if (white) {
-                s_img_fb[idx] |= mask;
-            } else {
-                s_img_fb[idx] &= (uint8_t)~mask;
-            }
+            band_set_pixel(px, py, luma >= s_bayer4[py & 3][px & 3]);
         }
     }
     xSemaphoreGive(s_lock);
@@ -424,13 +486,34 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
 bool led_status_draw_done(void) {
     if (!atomic_load(&s_ready)) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    uint8_t *fb = s_img_fb;
-    s_img_fb = NULL;
     bool ok = false;
-    if (fb) {
+    if (atomic_load(&s_img_active)) {
+        // Flush the rows that arrived (the rest of the band and every row
+        // below it stay white), then stream plane 0x26 white so no stale
+        // status card remains in it, and refresh what arrived even if the
+        // download or a panel write broke off partway.
+        while (s_band_y < SMART_CLOCK_EPD_HEIGHT) {
+            if (!img_flush_band()) break;
+        }
+        ok = !s_img_failed;
+        if (ssd1683_end_ram() != ESP_OK) ok = false;
+        if (ssd1683_begin_ram(0x26) != ESP_OK) {
+            ok = false;
+        } else {
+            band_clear(true);
+            for (int y = 0; y < SMART_CLOCK_EPD_HEIGHT; y += SMART_CLOCK_EPD_BAND_ROWS) {
+                int rows = SMART_CLOCK_EPD_HEIGHT - y;
+                if (rows > SMART_CLOCK_EPD_BAND_ROWS) rows = SMART_CLOCK_EPD_BAND_ROWS;
+                if (ssd1683_write_ram(s_band, (size_t)rows * SMART_CLOCK_EPD_ROW_BYTES) != ESP_OK) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ssd1683_end_ram() != ESP_OK) ok = false;
+        }
         refresh_starts();
-        ok = ssd1683_refresh(fb, SMART_CLOCK_EPD_FRAME_BYTES) == ESP_OK;
-        free(fb);
+        if (ssd1683_finish_refresh() != ESP_OK) ok = false;
+        atomic_store(&s_img_active, false);
         if (ok) atomic_store(&s_picture_visible, true);
     }
     xSemaphoreGive(s_lock);

@@ -150,10 +150,16 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
 // On a board with the full UI but no PSRAM or tunnel, only control JSON and Muse's
 // voice notes and live chat replies cross this session, and the whole session has
 // to fit in what internal RAM Wi-Fi, TLS and the display leave, so the buffers
-// below are smaller. The CYD's status screen leaves too little internal RAM for
-// the usual Link buffers, so it takes the smaller ones too.
+// below are smaller. The CYD's and the smart alarm clock's status screens leave
+// too little internal RAM for the usual Link buffers (on the clock, beside
+// Wi-Fi, TLS and BLE on a classic ESP32 with no PSRAM, they left too little
+// byte-addressable RAM for display.draw_file's download gate), so they take
+// the smaller ones too. Net saving there is about 15 KB: the two outbound
+// scratches and the WebSocket send buffer shrink by 21 KB, the inbound frame
+// scratch grows by 6 KB so 16 KB chat chunks still fit.
 #if (CONFIG_MUSE_ENABLED && !CONFIG_SPIRAM && !CONFIG_HOMEHUB_TUNNEL) || \
-    CONFIG_HOMEHUB_LED_BACKEND_CYD_ILI9341
+    CONFIG_HOMEHUB_LED_BACKEND_CYD_ILI9341 || \
+    CONFIG_HOMEHUB_LED_BACKEND_SMART_CLOCK_SSD1683
 #define SMALL_CONTROL_SESSION 1
 #else
 #define SMALL_CONTROL_SESSION 0
