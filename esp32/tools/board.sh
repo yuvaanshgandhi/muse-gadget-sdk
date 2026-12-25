@@ -28,6 +28,8 @@
 #              ESP32-2432S028 Cheap Yellow Display with a 240x320 status screen
 #   olighker-esp32-aio-01-epd420-4c-muse
 #              OLIGHKER display-only ESP32 with a 400x300 four-ink e-paper
+#   smart-alarm-clock
+#              Smart Alarm Clock ESP32 with a 400x300 GDEY042T81 (SSD1683) e-paper
 #   sensecap-indicator
 #              Seeed SenseCAP Indicator (ESP32-S3) with a 4 inch display
 #   home-assistant-voice
@@ -108,7 +110,7 @@ case "$BOARD" in
     # The C61's own USB-Serial-JTAG.
     PORTS="/dev/cu.usbmodem* /dev/ttyACM*"
     ;;
-  esp32-2432s028|olighker-esp32-aio-01-epd420-4c-muse)
+  esp32-2432s028|olighker-esp32-aio-01-epd420-4c-muse|smart-alarm-clock)
     TARGET=esp32
     DEFAULTS="$DEFAULTS;devices/sdkconfig.$BOARD"
     # CH340 bridge.

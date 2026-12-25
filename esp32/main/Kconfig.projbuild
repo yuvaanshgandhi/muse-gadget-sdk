@@ -856,6 +856,10 @@ menu "ESP32 Device SDK"
             bool "OLIGHKER-ESP32-AIO-01-EPD420-4C-MUSE four-ink e-paper"
             depends on IDF_TARGET_ESP32
 
+        config HOMEHUB_LED_BACKEND_SMART_CLOCK_SSD1683
+            bool "Smart Alarm Clock ESP32 GDEY042T81 (SSD1683) 400x300 B/W e-paper"
+            depends on IDF_TARGET_ESP32
+
         config HOMEHUB_LED_BACKEND_VOICE_RING
             bool "Home Assistant Voice PE 12-LED ring"
             depends on IDF_TARGET_ESP32S3
@@ -938,6 +942,7 @@ menu "ESP32 Device SDK"
         default y if HOMEHUB_LED_BACKEND_WAVESHARE_SSD1681
         default y if HOMEHUB_LED_BACKEND_WAVESHARE_EPD154G
         default y if HOMEHUB_LED_BACKEND_OLIGHKER_AIO_01_EPD420_4C
+        default y if HOMEHUB_LED_BACKEND_SMART_CLOCK_SSD1683
         help
             Set for backends with a display: the status bars, animation and
             agent name (a still status screen on e-paper), and the display.*

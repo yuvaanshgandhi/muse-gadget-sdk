@@ -151,6 +151,9 @@ if(CONFIG_HOMEHUB_LED_MATRIX)
 elseif(CONFIG_HOMEHUB_LED_BACKEND_OLIGHKER_AIO_01_EPD420_4C)
     list(APPEND GADGET_SRCS "boards/olighker-esp32-aio-01-epd420-4c-muse/status.c"
                            "boards/olighker-esp32-aio-01-epd420-4c-muse/jd79668.c")
+elseif(CONFIG_HOMEHUB_LED_BACKEND_SMART_CLOCK_SSD1683)
+    list(APPEND GADGET_SRCS "boards/smart-alarm-clock/status.c"
+                           "boards/smart-alarm-clock/ssd1683.c")
 elseif(CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179)
     list(APPEND GADGET_SRCS "epaper_status.c" "epd_uc8179.c" "reterminal_battery.c")
 elseif(CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_SPECTRA6)
